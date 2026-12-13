@@ -1737,13 +1737,16 @@ plotHomeMachineBtn.addEventListener('click', async () => {
     if (!plotSession) return;
     plotHomeMachineBtn.disabled = true;
     try {
-        setPlotStatus('Seeking machine home…');
-        await plotSession.homeMachine();
-        // HM redefines the origin as the machine's corner, so the paper origin
-        // the user parked by hand is gone.
+        setPlotStatus('Returning to the origin…');
+        await plotSession.homeMachine(currentPlotProfile());
+        // Home goes back to where the motors were last enabled — the origin the
+        // user parked by hand — not to a machine corner: both the step-count
+        // return and HM move to (0, 0) of the firmware's step counters, which
+        // EM resets (EBB reference, HM). So the origin survives and nothing
+        // needs re-parking.
         motorsReleased = false;
         plotMotorsBtn.textContent = 'Release motors';
-        setPlotStatus('At machine home. Origin is now the machine corner — re-park before plotting.', 'warning');
+        setPlotStatus('At the origin — ready to plot.');
     } catch (e) {
         setPlotStatus(e instanceof Error ? e.message : String(e), 'error');
     } finally {

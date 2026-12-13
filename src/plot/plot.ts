@@ -374,19 +374,28 @@ export class PlotSession {
     }
 
     /**
-     * Seek the machine's own home corner via the firmware's HM command.
+     * Return to the origin: where the motors were last enabled, i.e. the
+     * paper corner the user parked the pen on.
      *
-     * Absolute rather than relative, so unlike `home()` this is correct even
-     * after an emergency stop has invalidated software tracking — it is the
-     * recovery path. The cost is that HM homes to the *machine's* corner, not
-     * the paper origin the user set, and it redefines the origin to that
-     * corner: re-park before plotting again.
+     * Absolute rather than relative — it goes by the firmware's own step
+     * counters, not nib's tracked position — so it is correct even after an
+     * emergency stop has invalidated software tracking: it is the recovery
+     * path. It does not move the origin. (An earlier comment here said HM
+     * homes to the machine's corner and redefines the origin; per the EBB
+     * reference HM moves to (0, 0) of the step counters, the same place.)
      *
-     * Requires EBB firmware >= 2.6.2; throws a descriptive error otherwise.
+     * Needs QS (firmware >= 2.4.3) for the step-count return, or HM (>= 2.6.2)
+     * for the fallback; throws a descriptive error if neither is available.
      */
-    async homeMachine(): Promise<void> {
+    async homeMachine(profile?: Profile): Promise<void> {
         await this.ensureConnected();
-        await this.backend.homeMachine();
+        // With a profile the backend can return by the firmware's step count
+        // with an accelerated move at pen-up speed, even before any plot has
+        // run (vendor README item 13); without one, before the first plot,
+        // it falls back to HM's fixed crawl.
+        await this.backend.homeMachine(
+            profile ? { name: 'watertight', ...profile } : undefined,
+        );
     }
 
     /** De-energise the steppers so the arm can be positioned by hand. */
