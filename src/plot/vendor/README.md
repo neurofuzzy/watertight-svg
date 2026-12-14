@@ -83,7 +83,7 @@ Items 11–16 were first made in trixelart's copy of this directory
 (`src/lib/plot/vendor/`, where they are its divergences 1–6) and ported back
 here. Both copies now carry the same sixteen. They fix bugs that are nib's own,
 and are proposed upstream as jheuer/nib#1 (reply stream: 14, 15), #2 (step
-lattice: 12) and #3 (homing: 11, 13). If those merge, a re-sync from upstream
+lattice: 12), #3 (homing: 11, 13) and #4 (pen lift: 16). If those merge, a re-sync from upstream
 drops them from this list.
 
 11. **`ebb.ts`: settle before the return home.** After a pass's final pen-up it
