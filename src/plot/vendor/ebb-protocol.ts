@@ -377,12 +377,19 @@ export class EbbCommands {
    * up position before issuing any lateral move. Use {@link penUp} when you
    * want a blocking wait included.
    *
-   * Protects against the EBB 2.8.1 firmware bug where SP,0 is silently
-   * ignored when the firmware thinks the pen is already up — the S2 command
-   * drives the servo directly and always takes effect.
+   * DIVERGENCE FROM UPSTREAM: SP,1 raises the pen and SP,0 lowers it (EBB docs:
+   * SP,1 → Servo_Min, the SC,4 pen-up position; SP,0 → Servo_Max, SC,5).
+   * nib had them swapped. Both SP and S2 are queued, so the swapped pen-up
+   * drove the pen *down* for the whole SP duration before this S2 lifted it:
+   * a dip onto the paper at the start of every plot, and on every lift a
+   * pen that only began to rise when the caller's settle wait was already
+   * over, so the travel set off with the nib still on the paper. (That is
+   * also what upstream took for a firmware bug that "ignores SP,0".) The S2
+   * now names the same position as the SP, and stays only as a belt-and-
+   * braces drive to the cached raw value.
    */
   async sendPenUp(durationMs: number): Promise<void> {
-    await this.command(`SP,0,${durationMs}`)
+    await this.command(`SP,1,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoUpRaw},4,16000,0`)
     }
@@ -391,9 +398,10 @@ export class EbbCommands {
   /**
    * Send pen-down command and S2 confirmation without sleeping. Caller must
    * wait {@link durationMs} + pen_delay_down before starting any stroke.
+   * DIVERGENCE FROM UPSTREAM: SP,0 lowers the pen — see {@link sendPenUp}.
    */
   async sendPenDown(durationMs: number): Promise<void> {
-    await this.command(`SP,1,${durationMs}`)
+    await this.command(`SP,0,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoDownRaw},4,16000,0`)
     }

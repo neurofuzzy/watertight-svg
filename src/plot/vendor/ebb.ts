@@ -97,7 +97,7 @@ export class EBBBackend implements PlotBackend {
     this.useLm = this.caps.lm
 
     // Enable motors now; DO NOT penUp yet. At connect-time we have no profile,
-    // so we can't fire the S2 servo-position safety net — a lone SP,0 against
+    // so we can't fire the S2 servo-position safety net — a lone SP against
     // the firmware's stale SC,4 value risks leaving the pen on the paper for
     // the ~500ms until runMoves.penUp finally lifts it. That interval shows
     // as an ink dot at (0,0). Deferring all servo control to runMoves (where
@@ -731,9 +731,10 @@ export class EBBBackend implements PlotBackend {
         void strokeStartIdx
       }
 
-      // Force pen up via S2 — SP,0 can be silently no-op'd by firmware if it
-      // thinks the pen is already up, even when it's physically down. S2
-      // drives the servo directly to the configured pen-up raw value.
+      // Force pen up via S2, which drives the servo directly to the
+      // configured pen-up raw value. (DIVERGENCE FROM UPSTREAM: upstream said
+      // this was because "SP,0 can be silently no-op'd by firmware"; SP,0 is
+      // in fact pen-down — see EbbCommands.sendPenUp. Kept as a safety net.)
       await this.ebb.forceServoUp()
       await sleep(300)
       // Also update firmware pen-state so later SP commands in this session

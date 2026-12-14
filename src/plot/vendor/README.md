@@ -79,9 +79,9 @@ Keep this list current — it is the diff to reapply when re-syncing.
     shortcut. Removed `ACCEL_MAX_MMS2` from the imports with the dead
     `travelLowerBoundMs` maths.
 
-Items 11–15 were first made in trixelart's copy of this directory
-(`src/lib/plot/vendor/`, where they are its divergences 1–5) and ported back
-here. Both copies now carry the same fifteen. They fix bugs that are nib's own,
+Items 11–16 were first made in trixelart's copy of this directory
+(`src/lib/plot/vendor/`, where they are its divergences 1–6) and ported back
+here. Both copies now carry the same sixteen. They fix bugs that are nib's own,
 and are proposed upstream as jheuer/nib#1 (reply stream: 14, 15), #2 (step
 lattice: 12) and #3 (homing: 11, 13). If those merge, a re-sync from upstream
 drops them from this list.
@@ -123,8 +123,20 @@ drops them from this list.
     reply, which is recognisable, then drains for 60 ms. `V` does not touch motion,
     so it is safe at any time.
 
-The command encoding and the planner are unmodified. Items 14 and 15 change
-only how replies are read.
+16. **`ebb-protocol.ts`: `SP,1` raises the pen and `SP,0` lowers it.** Upstream
+    had them swapped (EBB docs: `SP,1` → Servo_Min, the `SC,4` pen-up position;
+    `SP,0` → Servo_Max, `SC,5`). Each SP is followed by an S2 to the right raw
+    position, so the pen always ended where it should, which is why plots
+    looked right. But both commands are queued and SP holds the queue for its
+    duration, so every lift kept the pen down 75 ms longer and started rising
+    only as the travel set off (a drag off the end of each stroke, plain on
+    short isolated strokes), every drop started falling only as the stroke did
+    (its start drawn in the air), and the lift at the start and end of a pass
+    dipped a raised pen onto the paper. Upstream's comments blame "an EBB 2.8.1
+    bug where SP,0 is ignored"; that was this. Confirmed on an AxiDraw.
+
+The planner is unmodified, and so is the command encoding apart from item 16's
+SP values. Items 14 and 15 change only how replies are read.
 
 ## Known upstream behaviour worth remembering
 
