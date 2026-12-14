@@ -15,7 +15,7 @@ import type { RunJobResult } from './types.ts'
 import type { JobMetrics } from './job.ts'
 import {
   EbbCommands,
-  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS,
+  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS, STEPS_PER_MM,
   firmwareCapabilities, type EbbCapabilities,
 } from './ebb-protocol.ts'
 import type { EbbTransport } from './transport.ts'
@@ -97,7 +97,7 @@ export class EBBBackend implements PlotBackend {
     this.useLm = this.caps.lm
 
     // Enable motors now; DO NOT penUp yet. At connect-time we have no profile,
-    // so we can't fire the S2 servo-position safety net — a lone SP,0 against
+    // so we can't fire the S2 servo-position safety net — a lone SP against
     // the firmware's stale SC,4 value risks leaving the pen on the paper for
     // the ~500ms until runMoves.penUp finally lifts it. That interval shows
     // as an ink dot at (0,0). Deferring all servo control to runMoves (where
@@ -107,6 +107,7 @@ export class EBBBackend implements PlotBackend {
   }
 
   async moveTo(x: number, y: number, speed: number): Promise<void> {
+    ;({ x, y } = snapToSteps(x, y))
     const speedMms = percentToMms(speed, this.penIsDown)
     const dx = x - this.currentX
     const dy = y - this.currentY
@@ -134,6 +135,13 @@ export class EBBBackend implements PlotBackend {
     }
 
     stderrWrite(`  [home] returning (${this.currentX.toFixed(1)}, ${this.currentY.toFixed(1)}) → (0, 0)\n`)
+
+    // DIVERGENCE FROM UPSTREAM: return by the firmware's own step count when
+    // it can report one. See returnToOrigin().
+    if (this.caps.qs) {
+      await this.returnToOrigin()
+      return
+    }
 
     if (Math.abs(this.currentX) < 0.001 && Math.abs(this.currentY) < 0.001) {
       stderrWrite(`  [home] already at origin\n`)
@@ -287,12 +295,75 @@ export class EBBBackend implements PlotBackend {
   }
 
   /**
+   * DIVERGENCE FROM UPSTREAM: return to the origin by the firmware's step
+   * counters (QS), which count every step actually taken since the motors
+   * were enabled — the origin. The software position is only ever what was
+   * asked for: upstream it drifted from the arm by its rounding (now snapped
+   * away, see snapToSteps), and after a Stop it is the end of the last
+   * completed stroke rather than wherever the arm halted. The step count is
+   * right in both cases, so the return lands on the origin exactly, and every
+   * colour pass after it starts from the same point as the first.
+   *
+   * Waits for the motion queue to drain first, or QS would read a position
+   * the arm has not reached yet. The move back is an accelerated LM trapezoid
+   * at pen-up speed when the profile is known, else SM at its cap. A count
+   * converts back to millimetres exactly, so the LM steps are exactly the
+   * negated count.
+   */
+  private async returnToOrigin(): Promise<void> {
+    await this.waitForIdle()
+    const { steps1, steps2 } = await this.ebb.querySteps()
+    const x = (steps1 + steps2) / (2 * STEPS_PER_MM)
+    const y = (steps1 - steps2) / (2 * STEPS_PER_MM)
+    stderrWrite(`  [home] firmware count (${steps1}, ${steps2}) = (${x.toFixed(3)}, ${y.toFixed(3)}) mm\n`)
+    if (steps1 !== 0 || steps2 !== 0) {
+      const profile = this.activeProfile
+      if (this.useLm && profile) {
+        await this.lmSingleMove(-x, -y, profile, false)
+        await this.waitForIdle()
+      } else {
+        await this.ebb.move(-x, -y, SPEED_PENUP_MAX_MMS)
+      }
+    }
+    this.currentX = 0
+    this.currentY = 0
+  }
+
+  /** DIVERGENCE FROM UPSTREAM: poll QM until both motors are idle, up to 10 s. */
+  private async waitForIdle(): Promise<void> {
+    if (!this.caps.qm) return
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      const { moving } = await this.ebb.queryMotors()
+      if (!moving) return
+      await sleep(20)
+    }
+  }
+
+  /**
    * Firmware-native home via HM. Use after a pause/ES when software position
    * is stale — HM uses the firmware's internal step counter (the origin set
    * when motors were enabled), so it returns to the physical origin regardless
    * of whether currentX/Y agrees.
    */
-  async homeMachine(): Promise<void> {
+  async homeMachine(profile?: ResolvedProfile): Promise<void> {
+    // DIVERGENCE FROM UPSTREAM: an accelerated LM return from the firmware's
+    // step count when the board can do it (see returnToOrigin), so Home
+    // machine moves at pen-up speed instead of crawling at HM's fixed rate.
+    // HM — which goes to the same place — is the fallback.
+    if (profile) this.activeProfile = profile
+    // DIVERGENCE FROM UPSTREAM: Home machine is the recovery button, so it must
+    // not depend on the reply stream being in step — resync first (see
+    // EbbCommands.resync).
+    await this.ebb.resync()
+    if (this.caps.qs && this.useLm && this.activeProfile) {
+      if (this.penIsDown) {
+        await this.ebb.penUp(this.servoRaiseDurationMs).catch(() => undefined)
+        this.penIsDown = false
+      }
+      await this.returnToOrigin()
+      return
+    }
     if (!this.caps.hm) {
       throw new Error(
         `HM requires EBB firmware ≥ 2.6.2 (board reports ${this.caps.firmware.join('.')}). ` +
@@ -340,6 +411,8 @@ export class EBBBackend implements PlotBackend {
     signal?: AbortSignal,
   ): Promise<void> {
     if (points.length < 2) return
+    // DIVERGENCE FROM UPSTREAM: on the step lattice, as in runMoves.
+    points = points.map((p) => snapToSteps(p.x, p.y))
 
     // First stroke of the session: physically lift the pen before any travel.
     // configureSession deliberately skips SP commands so connect is silent;
@@ -485,6 +558,9 @@ export class EBBBackend implements PlotBackend {
     const marginMm = options.marginMm ?? 0
 
     this.activeProfile = profile
+    // DIVERGENCE FROM UPSTREAM: start every plot in step with the board, whatever
+    // the last one left queued (see EbbCommands.resync).
+    await this.ebb.resync()
     await this.ebb.configureServo(profile.penPosUp, profile.penPosDown)
     await this.ebb.setServoTimeout(profile.servoIdleMs ?? 60_000)
     this.servoRaiseDurationMs = servoDurationMs(profile.penRateRaise ?? 75, profile.penPosUp, profile.penPosDown)
@@ -507,7 +583,19 @@ export class EBBBackend implements PlotBackend {
       : rotated
     const simplifyMm = options.simplifyMm ?? 0
     const simplified = simplifyMm > 0 ? simplifyMoves(translated, simplifyMm) : translated
-    const { moves } = reorder(simplified, options.optimize ?? 0)
+    // DIVERGENCE FROM UPSTREAM: every target snapped to the step lattice. Each
+    // move was converted to whole steps on its own (round per move) while the
+    // tracked position kept the exact millimetres, so up to half a step per
+    // axis went missing on every move and the arm wandered from where it was
+    // told it was: 0.25 mm over one colour pass of a letter-size plot, mostly
+    // one way, and the return home sent it back by the tracked position, not
+    // the steps taken. The next pass then started from the wrong origin and
+    // did not register with the first. With every target on the lattice each
+    // move is an exact whole number of steps, so position and arm never part.
+    // The snap moves a point by at most 1/160 mm.
+    const moves = reorder(simplified, options.optimize ?? 0).moves.map(
+      (m) => ({ ...m, ...snapToSteps(m.x, m.y) }),
+    )
 
     const speedDown = percentToMms(profile.speedPendown, true)
     const speedUp   = percentToMms(profile.speedPenup, false)
@@ -643,15 +731,20 @@ export class EBBBackend implements PlotBackend {
         void strokeStartIdx
       }
 
-      // Force pen up via S2 — SP,0 can be silently no-op'd by firmware if it
-      // thinks the pen is already up, even when it's physically down. S2
-      // drives the servo directly to the configured pen-up raw value.
+      // Force pen up via S2, which drives the servo directly to the
+      // configured pen-up raw value. (DIVERGENCE FROM UPSTREAM: upstream said
+      // this was because "SP,0 can be silently no-op'd by firmware"; SP,0 is
+      // in fact pen-down — see EbbCommands.sendPenUp. Kept as a safety net.)
       await this.ebb.forceServoUp()
       await sleep(300)
       // Also update firmware pen-state so later SP commands in this session
       // behave correctly.
       await this.ebb.penUp(this.servoRaiseDurationMs).catch(() => undefined)
       this.penIsDown = false
+      // DIVERGENCE FROM UPSTREAM: settle before the return home. The final
+      // lift went straight into the home move, with no pen_delay_up and
+      // no margin, so the arm could leave while the pen was still rising.
+      await sleep(this.penDelayUpMs + FINAL_LIFT_SETTLE_MS)
       await this.home()
     }
 
@@ -696,6 +789,20 @@ export interface RunJobOptions {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * DIVERGENCE FROM UPSTREAM: the nearest point the motors can actually reach.
+ * Motor 1 turns (x + y)·STEPS_PER_MM steps and motor 2 (x − y)·STEPS_PER_MM,
+ * so the reachable points are where both of those are whole numbers.
+ */
+function snapToSteps(x: number, y: number): { x: number; y: number } {
+  const s1 = Math.round((x + y) * STEPS_PER_MM)
+  const s2 = Math.round((x - y) * STEPS_PER_MM)
+  return { x: (s1 + s2) / (2 * STEPS_PER_MM), y: (s1 - s2) / (2 * STEPS_PER_MM) }
+}
+
+/** Extra wait after a pass's final pen-up, before the arm heads home. */
+const FINAL_LIFT_SETTLE_MS = 500
 
 /**
  * Convert an axicli-style pen rate (1–100) and position delta (0–100) to an

@@ -130,6 +130,8 @@ export function firmwareCapabilities(fw: readonly [number, number, number]): Ebb
 
 /** Default per-command response timeout (ms). */
 const COMMAND_TIMEOUT_MS = 3000
+/** DIVERGENCE FROM UPSTREAM: how long `resync` waits for stragglers after V. */
+const RESYNC_QUIET_MS = 60
 
 // ─── EbbCommands class ───────────────────────────────────────────────────────
 
@@ -162,6 +164,37 @@ export class EbbCommands {
       // Transport-level timeout message; include the command for debuggability.
       const msg = err instanceof Error ? err.message : String(err)
       throw new Error(`EBB command "${cmd}" failed: ${msg}`)
+    }
+  }
+
+  /**
+   * DIVERGENCE FROM UPSTREAM: put the reply stream back in step with the
+   * commands. The transport queues every line the board sends, and a command
+   * reads the first queued line as its reply, so one unread line — `ES`'s two
+   * reply lines after a Stop, or the late answer to a read that timed out —
+   * shifts every later reply by one. After a Stop, Home machine's QS read the
+   * QM before it and failed on `QS: expected OK after "QM,0,0,0,0"`.
+   *
+   * A barrier: send `V`, whose reply is recognisable, and discard every line
+   * up to and including it; then drain anything that follows within a short
+   * quiet window (a stale `V` reply queued ahead of ours would otherwise end
+   * the barrier one line early). Safe at any time: V does not touch motion.
+   */
+  async resync(): Promise<void> {
+    // Listening before sending, as command() does: a transport that drops
+    // lines nobody is waiting for would otherwise lose a fast reply.
+    let line = this.transport.readLine(COMMAND_TIMEOUT_MS)
+    await this.transport.write('V\r')
+    const deadline = Date.now() + COMMAND_TIMEOUT_MS
+    for (;;) {
+      if (/Firmware Version/i.test(await line)) break
+      const left = deadline - Date.now()
+      if (left <= 0) throw new Error('EBB resync: no reply to V')
+      line = this.transport.readLine(left)
+    }
+    for (;;) {
+      const extra = await this.transport.readLine(RESYNC_QUIET_MS).catch(() => null)
+      if (extra === null) return
     }
   }
 
@@ -251,7 +284,18 @@ export class EbbCommands {
    */
   async querySteps(): Promise<{ steps1: number; steps2: number }> {
     const resp = await this.command('QS')
-    const parts = resp.split(',')
+    // DIVERGENCE FROM UPSTREAM: consume the trailing OK here. The transport
+    // queues every line it receives, so the "sleep ~200ms" advice above
+    // drains nothing: the OK waited in the queue, the next command took it as
+    // its own reply, and from then on every command read the reply to the one
+    // before — after Home machine, the first LM was handed a stale
+    // `QM,1,1,1,1` and the plot died. Legacy-format replies only; the
+    // "future" format (`QS,s1,s2`) sends no OK.
+    if (!resp.startsWith('QS')) {
+      const ok = await this.transport.readLine(COMMAND_TIMEOUT_MS).catch(() => '')
+      if (ok !== 'OK') throw new Error(`QS: expected OK after "${resp}", got "${ok}"`)
+    }
+    const parts = resp.replace(/^QS,/, '').split(',')
     return {
       steps1: parseInt(parts[0] ?? '0', 10),
       steps2: parseInt(parts[1] ?? '0', 10),
@@ -261,15 +305,32 @@ export class EbbCommands {
   /** Query motor status. Returns true if motors are moving. */
   async queryMotors(): Promise<{ moving: boolean; queueDepth: number }> {
     let resp = await this.command('QM')
-    if (resp === 'OK') resp = await this.command('QM')
+    // DIVERGENCE FROM UPSTREAM: a bare OK here is a stale reply to an earlier
+    // command, and the QM's own reply is the next line. Upstream sent a
+    // second QM, which left the first one's reply queued and every later
+    // command reading its predecessor's answer; reading the next line
+    // instead puts the stream back in step.
+    if (resp === 'OK') resp = await this.transport.readLine(COMMAND_TIMEOUT_MS)
     const parts = resp.split(',')
     const moving = parts[2] === '1' || parts[3] === '1'
     return { moving, queueDepth: 0 }
   }
 
-  /** Emergency stop — halts all motion immediately. */
+  /**
+   * Emergency stop — halts all motion immediately.
+   *
+   * DIVERGENCE FROM UPSTREAM: in legacy reply mode ES answers with a status line and then
+   * `OK`; both are read here, so neither is left queued for the next command
+   * (upstream used send() and read neither). Best-effort: a board that answers
+   * differently is resynced rather than failing the stop.
+   */
   async emergencyStop(): Promise<void> {
-    await this.send('ES')
+    const resp = await this.command('ES').catch(() => null)
+    if (resp === null) return this.resync().catch(() => undefined)
+    if (resp !== 'OK' && !resp.startsWith('ES')) {
+      const ok = await this.transport.readLine(COMMAND_TIMEOUT_MS).catch(() => null)
+      if (ok !== 'OK') await this.resync().catch(() => undefined)
+    }
   }
 
   // ── Servo configuration ───────────────────────────────────────────────────
@@ -316,12 +377,19 @@ export class EbbCommands {
    * up position before issuing any lateral move. Use {@link penUp} when you
    * want a blocking wait included.
    *
-   * Protects against the EBB 2.8.1 firmware bug where SP,0 is silently
-   * ignored when the firmware thinks the pen is already up — the S2 command
-   * drives the servo directly and always takes effect.
+   * DIVERGENCE FROM UPSTREAM: SP,1 raises the pen and SP,0 lowers it (EBB docs:
+   * SP,1 → Servo_Min, the SC,4 pen-up position; SP,0 → Servo_Max, SC,5).
+   * nib had them swapped. Both SP and S2 are queued, so the swapped pen-up
+   * drove the pen *down* for the whole SP duration before this S2 lifted it:
+   * a dip onto the paper at the start of every plot, and on every lift a
+   * pen that only began to rise when the caller's settle wait was already
+   * over, so the travel set off with the nib still on the paper. (That is
+   * also what upstream took for a firmware bug that "ignores SP,0".) The S2
+   * now names the same position as the SP, and stays only as a belt-and-
+   * braces drive to the cached raw value.
    */
   async sendPenUp(durationMs: number): Promise<void> {
-    await this.command(`SP,0,${durationMs}`)
+    await this.command(`SP,1,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoUpRaw},4,16000,0`)
     }
@@ -330,9 +398,10 @@ export class EbbCommands {
   /**
    * Send pen-down command and S2 confirmation without sleeping. Caller must
    * wait {@link durationMs} + pen_delay_down before starting any stroke.
+   * DIVERGENCE FROM UPSTREAM: SP,0 lowers the pen — see {@link sendPenUp}.
    */
   async sendPenDown(durationMs: number): Promise<void> {
-    await this.command(`SP,1,${durationMs}`)
+    await this.command(`SP,0,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoDownRaw},4,16000,0`)
     }
@@ -416,8 +485,6 @@ export class EbbCommands {
     if (maxSteps === 0) return
 
     const durationMs = Math.round((maxSteps / stepsPerSec) * 1000)
-    // Drain the floating OK that QS sends as a second serial event.
-    await sleep(200)
 
     const resp = await this.command(`HM,${stepsPerSec}`)
     if (!resp.startsWith('OK')) throw new Error(`HM rejected: ${resp}`)
